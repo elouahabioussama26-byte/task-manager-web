@@ -2,7 +2,7 @@ name: Deploy Task Manager
 
 on:
   workflow_run:
-    workflows: ["Task Manager CI/CD"]
+    workflows: ["Task Manager CI/CD =="]
     types: [completed]
     branches: [main]
   workflow_dispatch:
