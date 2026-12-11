@@ -1,0 +1,61 @@
+name: Deploy Task Manager
+
+on:
+  workflow_run:
+    workflows: ["Task Manager CI/CD"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: task-manager-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Ubuntu WSL
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 10
+
+    steps:
+      - name: Check Docker access
+        run: docker info --format 'Docker Engine {{.ServerVersion}}'
+
+      - name: Pull published image
+        run: docker pull oussai/task-manager:latest
+
+      - name: Replace running container
+        shell: bash
+        run: |
+          docker rm -f task-manager >/dev/null 2>&1 || true
+
+          docker run -d \
+            --name task-manager \
+            --restart unless-stopped \
+            -p 8080:80 \
+            oussai/task-manager:latest
+
+      - name: Verify deployment
+        shell: bash
+        run: |
+          for attempt in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:8080/ >/dev/null; then
+              echo "Deployment successful: http://localhost:8080"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Deployment health check failed."
+          docker ps -a --filter name=task-manager
+          docker logs task-manager
+          exit 1
