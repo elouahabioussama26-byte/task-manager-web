@@ -5,7 +5,13 @@ on:
     workflows: ["Task Manager CI/CD =="]
     types: [completed]
     branches: [main]
+
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Version to deploy (e.g. 1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -17,45 +23,99 @@ concurrency:
 jobs:
   deploy:
     name: Deploy to Ubuntu WSL
+
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main')
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'
+      )
+
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 10
 
     steps:
+      - name: Checkout source commit
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: github.event_name == 'workflow_run'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Resolve image version
+        id: image
+        shell: bash
+        env:
+          MANUAL_IMAGE_TAG: ${{ github.event.inputs.image_tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
+            IMAGE_TAG=$(node -p "require('./package.json').version")
+          else
+            IMAGE_TAG="$MANUAL_IMAGE_TAG"
+          fi
+
+          if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" == *[[:space:]]* ]]; then
+            echo "Invalid image tag"
+            exit 1
+          fi
+
+          echo "Deploying version: $IMAGE_TAG"
+          echo "value=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
       - name: Check Docker access
-        run: docker info --format 'Docker Engine {{.ServerVersion}}'
+        run: |
+          docker info --format 'Docker Engine {{.ServerVersion}}'
 
       - name: Pull published image
-        run: docker pull oussai/task-manager:latest
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.value }}
+        run: |
+          docker pull "oussai/task-manager:${IMAGE_TAG}"
 
       - name: Replace running container
         shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.value }}
         run: |
+          IMAGE="oussai/task-manager:${IMAGE_TAG}"
+
           docker rm -f task-manager >/dev/null 2>&1 || true
 
           docker run -d \
             --name task-manager \
             --restart unless-stopped \
             -p 8080:80 \
-            oussai/task-manager:latest
+            "$IMAGE"
 
       - name: Verify deployment
         shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.value }}
         run: |
           for attempt in {1..20}; do
             if curl --fail --silent http://127.0.0.1:8080/ >/dev/null; then
-              echo "Deployment successful: http://localhost:8080"
+              echo "================================"
+              echo "DEPLOYMENT SUCCESS"
+              echo "Version: $IMAGE_TAG"
+              echo "URL: http://localhost:8080"
+              echo "================================"
+              docker ps --filter name=task-manager
               exit 0
             fi
+
+            echo "Waiting for application... ($attempt/20)"
             sleep 2
           done
 
-          echo "Deployment health check failed."
+          echo "DEPLOYMENT FAILED"
           docker ps -a --filter name=task-manager
-          docker logs task-manager
+          docker logs task-manager || true
           exit 1
